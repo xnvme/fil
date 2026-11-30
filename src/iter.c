@@ -45,6 +45,30 @@
 #define UPCIE_HEAP_SIZE(buf_total) \
 	(((buf_total) + UPCIE_HEAP_OVERHEAD + UPCIE_HEAP_ALIGN - 1) & ~(UPCIE_HEAP_ALIGN - 1))
 
+/**
+ * Size the page table and PRP lists of the GPU path's buffers. A command is
+ * whole file system blocks, which are whole pages, so it starts on a page, and
+ * at most FIL_IOSIZE_MAX, so its list fits a page.
+ *
+ * A command may start on any page, so the lists are windows of the page table
+ * that overlap by all but 'list_stride' entries. They take 1 / 'list_stride' of
+ * the buffers, which is little until 'iosize' nears FIL_IOSIZE_MAX: see the
+ * README.
+ */
+static void
+_gpu_prp_geometry(struct fil_iter *iter, struct fil_dev *device)
+{
+	const uint64_t per_page = FIL_PRP_PAGE_SIZE / sizeof(uint64_t);
+	struct fil_gpu_io *gpu_io = &device->gpu_io;
+	uint64_t nentries = iter->opts->iosize / FIL_PRP_PAGE_SIZE - 1;
+
+	gpu_io->npages = iter->buffer_size / FIL_PRP_PAGE_SIZE;
+	if (nentries >= 2) {
+		gpu_io->list_stride = per_page - nentries + 1;
+		gpu_io->list_npages = (gpu_io->npages - 1) / gpu_io->list_stride + 1;
+	}
+}
+
 static int
 _xnvme_setup(struct fil_iter *iter, struct fil_dev *device, const char *uri)
 {
@@ -68,6 +92,12 @@ _xnvme_setup(struct fil_iter *iter, struct fil_dev *device, const char *uri)
 			iter->opts->iosize, device->fs_blksize, FIL_PRP_PAGE_SIZE);
 		return EINVAL;
 	}
+	if (strncmp(backend, "aisio-", 6) == 0 && iter->opts->iosize > FIL_IOSIZE_MAX) {
+		fprintf(stderr,
+			"iosize (%lu) exceeds %lu, the most one PRP list page can address\n",
+			iter->opts->iosize, FIL_IOSIZE_MAX);
+		return EINVAL;
+	}
 
 	xnvme_opts_set_defaults(&opts);
 	opts.homi_id = iter->opts->homi_id;
@@ -81,8 +111,11 @@ _xnvme_setup(struct fil_iter *iter, struct fil_dev *device, const char *uri)
 		opts.device_heap_size = heap_size;
 		iter->type = FIL_P2P;
 	} else if (strcmp(backend, "aisio-gpu") == 0) {
+		_gpu_prp_geometry(iter, device);
 		opts.be = "upcie-cuda";
-		opts.device_heap_size = heap_size;
+		opts.device_heap_size = UPCIE_HEAP_SIZE(
+			(iter->buffer_size + device->gpu_io.list_npages * FIL_PRP_PAGE_SIZE) *
+			(iter->opts->batch_size / iter->n_devs));
 		iter->type = FIL_GPU;
 	} else if (strcmp(backend, "posix") == 0) {
 		iter->type = FIL_FILE;
@@ -691,6 +724,91 @@ _file_buffers_on_device(struct fil_iter *iter)
 	return iter->type == FIL_CUFILE || iter->opts->copy_to_gpu;
 }
 
+#ifdef FIL_CUDA_ENABLED
+/**
+ * Translate each buffer page, as buffers need not be contiguous, and write the
+ * PRP lists; fil_term() frees them
+ */
+static int
+_gpu_prps_alloc(struct fil_dev *device)
+{
+	const uint64_t per_page = FIL_PRP_PAGE_SIZE / sizeof(uint64_t);
+	struct fil_gpu_io *gpu_io = &device->gpu_io;
+	uint64_t nlists, *table;
+	int err;
+
+	gpu_io->page_iova = malloc(sizeof(uint64_t) * gpu_io->npages * device->n_buffers);
+	if (!gpu_io->page_iova) {
+		err = errno;
+		fprintf(stderr, "Could not allocate gpu_io.page_iova: %d\n", err);
+		return err;
+	}
+	for (uint32_t j = 0; j < device->n_buffers; j++) {
+		for (uint64_t p = 0; p < gpu_io->npages; p++) {
+			err = xnvme_buf_vtophys(
+				device->dev, (uint8_t *)device->buffers[j] + p * FIL_PRP_PAGE_SIZE,
+				&gpu_io->page_iova[j * gpu_io->npages + p]);
+			if (err) {
+				fprintf(stderr, "xnvme_buf_vtophys(): %d\n", err);
+				return err;
+			}
+		}
+	}
+
+	if (!gpu_io->list_npages) {
+		return 0;
+	}
+	nlists = gpu_io->list_npages * device->n_buffers;
+
+	table = calloc(nlists * per_page, sizeof(uint64_t));
+	if (!table) {
+		err = errno;
+		fprintf(stderr, "Could not allocate the PRP lists: %d\n", err);
+		return err;
+	}
+	for (uint64_t t = 0; t < nlists; t++) {
+		uint64_t j = t / gpu_io->list_npages;
+		uint64_t first = (t % gpu_io->list_npages) * gpu_io->list_stride;
+
+		for (uint64_t e = 0; e < per_page && first + e < gpu_io->npages; e++) {
+			table[t * per_page + e] =
+				gpu_io->page_iova[j * gpu_io->npages + first + e];
+		}
+	}
+
+	gpu_io->lists = xnvme_buf_alloc(device->dev, nlists * FIL_PRP_PAGE_SIZE);
+	if (!gpu_io->lists) {
+		err = errno ? errno : ENOMEM;
+		free(table);
+		fprintf(stderr, "Could not allocate gpu_io.lists: %d\n", err);
+		return err;
+	}
+	err = cudaMemcpy(gpu_io->lists, table, nlists * FIL_PRP_PAGE_SIZE, cudaMemcpyHostToDevice);
+	free(table);
+	if (err) {
+		fprintf(stderr, "cudaMemcpy(gpu_io.lists): %d\n", err);
+		return err;
+	}
+
+	gpu_io->list_iova = malloc(sizeof(uint64_t) * nlists);
+	if (!gpu_io->list_iova) {
+		err = errno;
+		fprintf(stderr, "Could not allocate gpu_io.list_iova: %d\n", err);
+		return err;
+	}
+	for (uint64_t t = 0; t < nlists; t++) {
+		err = xnvme_buf_vtophys(device->dev, gpu_io->lists + t * per_page,
+					&gpu_io->list_iova[t]);
+		if (err) {
+			fprintf(stderr, "xnvme_buf_vtophys(): %d\n", err);
+			return err;
+		}
+	}
+
+	return 0;
+}
+#endif
+
 static int
 _alloc(struct fil_iter *iter, uint32_t n_buffers)
 {
@@ -863,7 +981,7 @@ _alloc(struct fil_iter *iter, uint32_t n_buffers)
 			}
 
 			// Pre-fill the fields that are constant for the whole run so the
-			// per-batch hot loop only writes slba/nlb/prp1.
+			// per-batch hot loop only writes slba, nlb and the PRPs.
 			memset(device->gpu_io.cmds_host, 0, sizeof(union xnvme_spec_sqe) * n_cmds);
 
 			for (uint32_t c = 0; c < n_cmds; c++) {
@@ -881,31 +999,9 @@ _alloc(struct fil_iter *iter, uint32_t n_buffers)
 				return err;
 			}
 
-			device->gpu_io.prp1_base = malloc(sizeof(uint64_t) * device->n_buffers);
-			if (!device->gpu_io.prp1_base) {
-				err = errno;
-				cudaFree(device->gpu_io.cmds_dev);
-				device->gpu_io.cmds_dev = NULL;
-				cudaFreeHost(device->gpu_io.cmds_host);
-				device->gpu_io.cmds_host = NULL;
-				fprintf(stderr, "Could not allocate gpu_io.prp1_base: %d\n", err);
+			err = _gpu_prps_alloc(device);
+			if (err) {
 				return err;
-			}
-
-			for (uint32_t j = 0; j < device->n_buffers; j++) {
-				uint64_t prp1;
-				err = xnvme_buf_vtophys(device->dev, device->buffers[j], &prp1);
-				if (err) {
-					free(device->gpu_io.prp1_base);
-					device->gpu_io.prp1_base = NULL;
-					cudaFree(device->gpu_io.cmds_dev);
-					device->gpu_io.cmds_dev = NULL;
-					cudaFreeHost(device->gpu_io.cmds_host);
-					device->gpu_io.cmds_host = NULL;
-					fprintf(stderr, "xnvme_buf_vtophys(): %d\n", err);
-					return err;
-				}
-				device->gpu_io.prp1_base[j] = prp1;
 			}
 #endif
 		}
@@ -996,6 +1092,9 @@ fil_term(struct fil_iter *iter)
 			for (uint32_t j = 0; j < device->n_buffers; j++) {
 				xnvme_buf_free(device->dev, device->buffers[j]);
 			}
+			if (device->gpu_io.lists) {
+				xnvme_buf_free(device->dev, device->gpu_io.lists);
+			}
 			cudaFree(device->cuda_queues_dev);
 			for (uint32_t q = 0; device->cuda_queues && q < iter->opts->gpu_nqueues;
 			     q++) {
@@ -1004,7 +1103,8 @@ fil_term(struct fil_iter *iter)
 			free(device->cuda_queues);
 			cudaFreeHost(device->gpu_io.cmds_host);
 			cudaFree(device->gpu_io.cmds_dev);
-			free(device->gpu_io.prp1_base);
+			free(device->gpu_io.page_iova);
+			free(device->gpu_io.list_iova);
 #endif
 			break;
 		case FIL_P2P:
