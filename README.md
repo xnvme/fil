@@ -64,6 +64,12 @@ devices = [
 The `homi` host heap (`--host-heap-size`) must hold the buffers of `aisio-cpu`:
 `--batch-size` of them, each the size of the largest file.
 
+`aisio-gpu` also keeps the PRP lists of its buffers in GPU memory. A command may start on
+any page of a buffer, so the lists are windows of the buffer's page table that overlap,
+and they take 1 / (514 - `--iosize` / 4096) of the buffers: under 1 % up to an `--iosize`
+of 1.5 MiB, but half the buffers at 2 MiB and as much again as the buffers at 2052 KiB.
+An `--iosize` of 8 KiB or less needs no lists.
+
 When `xal-server` re-indexes (with a `watchmode`), the `aisio` backends wait and read
 any batch the re-index raced again, and OpenDS waits for a stale index on its own. A
 re-index walks the whole file system, so keep files that
@@ -105,7 +111,7 @@ filperf [<device-uri>] --data-dir <path> [options]
 | `--homi-id <n>` | _(none)_ | Id of the `homi` server holding the device; required for the `aisio` and `opends` backends |
 | `--batch-size <n>` | `1` | Number of files per batch |
 | `--batches <n>` | `1` | Number of batches to read |
-| `--iosize <n>` | `4096` | Number of bytes per I/O, a multiple of the file system block size (`aisio` backends only) |
+| `--iosize <n>` | `4096` | Number of bytes per I/O, a multiple of the file system block size and at most the device's MDTS and 2052 KiB (`aisio` backends only) |
 | `--queue-depth <n>` | `128` | NVMe queue depth (`aisio` backends only) |
 | `--gpu-nqueues <n>` | `1` | Number of GPU queues (`aisio-gpu` only) |
 | `--warmup <n>` | `0` | Un-timed batches to run before starting the measurement window |

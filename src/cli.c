@@ -32,7 +32,8 @@ print_help(const char *name)
 	fprintf(stderr, "\t --homi-id \t | \t The id of the homi server holding the device. "
 			"Required for the aisio and opends backends\n");
 	fprintf(stderr, "\t --iosize \t | \t The number of bytes per I/O, a multiple of the file "
-			"system block size (default = 4096). Only relevant for backends: "
+			"system block size and at most the device's MDTS and 2052 KiB "
+			"(default = 4096). Only relevant for backends: "
 			"'aisio-cpu', 'aisio-gpu' and 'aisio-p2p'\n");
 	fprintf(stderr, "\t --gpu-nqueues \t | \t The number of GPU queues to create (default = "
 			"1). Only relevant for backend: 'aisio-gpu'\n");

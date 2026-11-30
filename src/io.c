@@ -271,13 +271,17 @@ struct fil_gpu_cmd_arg {
 	uint32_t buf_id;
 };
 
-/// Writes a read into byte 'off' of the buffer
+/// Writes a read: PRP1 at byte 'off' of the buffer, PRP2 at the next page or the PRP list
 static int
 _gpu_cmd(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off)
 {
 	struct fil_gpu_cmd_arg *a = arg;
 	struct fil_gpu_io *gpu_io = a->gpu_io;
+	const uint64_t *pages = gpu_io->page_iova + a->buf_id * gpu_io->npages;
 	uint64_t nbytes = nblocks * a->blocksize;
+	uint64_t page = off / FIL_PRP_PAGE_SIZE;
+	uint64_t npages = nbytes / FIL_PRP_PAGE_SIZE;
+	uint64_t entry = page + 1;
 	union xnvme_spec_sqe *cmd;
 
 	if (off + nbytes > a->iter->buffer_size || gpu_io->n_io == gpu_io->n_cmds) {
@@ -289,7 +293,16 @@ _gpu_cmd(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off)
 	cmd = &gpu_io->cmds_host[gpu_io->n_io++];
 	cmd->nvm.slba = slba;
 	cmd->nvm.nlb = nblocks - 1;
-	cmd->common.dptr.prp.prp1 = gpu_io->prp1_base[a->buf_id] + off;
+	cmd->common.dptr.prp.prp1 = pages[page];
+	if (npages == 1) {
+		cmd->common.dptr.prp.prp2 = 0;
+	} else if (npages == 2) {
+		cmd->common.dptr.prp.prp2 = pages[entry];
+	} else {
+		cmd->common.dptr.prp.prp2 = gpu_io->list_iova[a->buf_id * gpu_io->list_npages +
+							      entry / gpu_io->list_stride] +
+					    (entry % gpu_io->list_stride) * sizeof(uint64_t);
+	}
 	return 0;
 }
 

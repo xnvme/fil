@@ -41,11 +41,23 @@ struct fil_cufile_io {
 /// The PRP page size; xNVMe does not expose CC.MPS, which uPCIe sets to 4 KiB
 #define FIL_PRP_PAGE_SIZE 4096UL
 
+/// The most a command can read: PRP1 and one PRP list page, as uPCIe does not chain lists
+#define FIL_IOSIZE_MAX ((1 + FIL_PRP_PAGE_SIZE / sizeof(uint64_t)) * FIL_PRP_PAGE_SIZE)
+
+/**
+ * A buffer's PRP lists are its page table, in list pages starting 'list_stride'
+ * entries apart so that no list crosses a page
+ */
 struct fil_gpu_io {
 	union xnvme_spec_sqe *cmds_host;
 	union xnvme_spec_sqe *cmds_dev;
-	uint64_t *prp1_base;
-	uint32_t n_cmds; ///< Capacity of 'cmds_host' and 'cmds_dev'
+	uint64_t *page_iova;  ///< Device address of each buffer page
+	uint64_t *lists;      ///< In device memory; NULL when unused
+	uint64_t *list_iova;  ///< Device address of each list page
+	uint64_t npages;      ///< Pages per buffer
+	uint64_t list_npages; ///< List pages per buffer
+	uint64_t list_stride; ///< Entries between list pages
+	uint32_t n_cmds;      ///< Capacity of 'cmds_host' and 'cmds_dev'
 	uint32_t n_io;
 };
 
