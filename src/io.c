@@ -188,15 +188,8 @@ _submit_device(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id)
 		.blocksize = blocksize,
 		.nsid = xnvme_dev_get_nsid(device->dev),
 	};
-	uint32_t io_nblocks;
+	uint32_t io_nblocks = iter->opts->iosize / blocksize;
 	int err = 0;
-
-	if (iter->opts->iosize < blocksize || iter->opts->iosize % blocksize) {
-		fprintf(stderr, "iosize (%lu) must be a multiple of the device LBA size (%lu)\n",
-			iter->opts->iosize, blocksize);
-		return EINVAL;
-	}
-	io_nblocks = iter->opts->iosize / blocksize;
 
 	for (uint32_t j = 0; j < device->n_buffers; j++) {
 		struct xal_inode *file;
@@ -270,79 +263,77 @@ fil_cpu_submit(struct fil_iter *iter)
 }
 
 #ifdef FIL_CUDA_ENABLED
+struct fil_gpu_cmd_arg {
+	struct fil_iter *iter;
+	struct fil_gpu_io *gpu_io;
+	struct xal_inode *file;
+	uint64_t blocksize;
+	uint32_t buf_id;
+};
+
+/// Writes a read into byte 'off' of the buffer
+static int
+_gpu_cmd(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off)
+{
+	struct fil_gpu_cmd_arg *a = arg;
+	struct fil_gpu_io *gpu_io = a->gpu_io;
+	uint64_t nbytes = nblocks * a->blocksize;
+	union xnvme_spec_sqe *cmd;
+
+	if (off + nbytes > a->iter->buffer_size || gpu_io->n_io == gpu_io->n_cmds) {
+		fprintf(stderr, "File %s does not fit its buffer of %lu bytes\n", a->file->name,
+			a->iter->buffer_size);
+		return EINVAL;
+	}
+
+	cmd = &gpu_io->cmds_host[gpu_io->n_io++];
+	cmd->nvm.slba = slba;
+	cmd->nvm.nlb = nblocks - 1;
+	cmd->common.dptr.prp.prp1 = gpu_io->prp1_base[a->buf_id] + off;
+	return 0;
+}
+
 int
 fil_gpu_submit(struct fil_iter *iter)
 {
-	struct xal_inode *file;
-	struct xal_extent extent;
 	struct timespec start, end;
 	struct fil_dev *device;
-	union xnvme_spec_sqe *cmd;
-	uint64_t nblocks, nbytes, slba, offset;
-	uint32_t dev_id, buf_id;
+	uint32_t dev_id;
 	int err;
 
-	uint64_t max_ios_per_buf = iter->buffer_size / iter->opts->iosize;
 	uint64_t blocksizes[iter->n_devs];
-	uint32_t nlbs[iter->n_devs];
-	uint32_t xal_blksizes[iter->n_devs];
+	uint32_t io_nblocks[iter->n_devs];
 
 	for (uint32_t i = 0; i < iter->n_devs; i++) {
 		blocksizes[i] = xnvme_dev_get_geo(iter->devs[i]->dev)->lba_nbytes;
-		if (iter->opts->iosize < blocksizes[i] || iter->opts->iosize % blocksizes[i]) {
-			fprintf(stderr,
-				"iosize (%lu) must be a multiple of the device LBA size (%lu)\n",
-				iter->opts->iosize, blocksizes[i]);
-			return EINVAL;
-		}
-		nlbs[i] = iter->opts->iosize / blocksizes[i] - 1;
-		xal_blksizes[i] = xal_get_sb_blocksize(iter->devs[i]->xal);
+		io_nblocks[i] = iter->opts->iosize / blocksizes[i];
 		iter->devs[i]->gpu_io.n_io = 0;
 	}
 
 	clock_gettime(CLOCK_MONOTONIC_RAW, &start);
 	FIL_TIME_BEGIN(iter);
 	for (uint32_t i = 0; i < iter->opts->batch_size; i++) {
+		struct fil_gpu_cmd_arg arg;
+
 		dev_id = i % iter->n_devs;
 		device = iter->devs[dev_id];
-		buf_id = device->buf++ % device->n_buffers;
-		offset = 0;
+		arg = (struct fil_gpu_cmd_arg){
+			.iter = iter,
+			.gpu_io = &device->gpu_io,
+			.blocksize = blocksizes[dev_id],
+			.buf_id = device->buf++ % device->n_buffers,
+		};
 
-		err = fil_next_inode(iter, device, dev_id, buf_id, &file);
+		err = fil_next_inode(iter, device, dev_id, arg.buf_id, &arg.file);
 		if (err) {
 			return err;
 		}
 		FIL_TIME_TICK(iter, prep_meta_time);
 
-		for (uint32_t j = 0; j < file->content.extents.count; j++) {
-			struct xal_extent *at =
-				xal_extent_at(device->xal, file->content.extents.extent_idx + j);
-
-			if (!at) {
-				return ESTALE;
-			}
-			extent = *at;
-			slba = fil_extent_slba(device, &extent, blocksizes[dev_id]);
-			nbytes = extent.nblocks * xal_blksizes[dev_id];
-			nblocks = nbytes / blocksizes[dev_id];
-
-			for (uint64_t k = 0; k < nblocks / (nlbs[dev_id] + 1); k++) {
-				cmd = &device->gpu_io.cmds_host[device->gpu_io.n_io];
-
-				if (offset >= max_ios_per_buf) {
-					fprintf(stderr,
-						"File %s does not fit its buffer of %lu bytes\n",
-						file->name, iter->buffer_size);
-					return EINVAL;
-				}
-
-				cmd->nvm.slba = slba + k * (nlbs[dev_id] + 1);
-				cmd->nvm.nlb = nlbs[dev_id];
-				cmd->common.dptr.prp.prp1 = device->gpu_io.prp1_base[buf_id] +
-							    offset * iter->opts->iosize;
-				device->gpu_io.n_io++;
-				offset++;
-			}
+		err = _file_cmds(device, arg.file, blocksizes[dev_id], io_nblocks[dev_id],
+				 _gpu_cmd, &arg);
+		if (err) {
+			return err;
 		}
 		FIL_TIME_TICK(iter, prep_cmds_time);
 	}

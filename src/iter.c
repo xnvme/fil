@@ -58,6 +58,17 @@ _xnvme_setup(struct fil_iter *iter, struct fil_dev *device, const char *uri)
 	CUfileError_t status;
 #endif
 
+	// The aisio backends read whole file system blocks, which are whole pages
+	if (strncmp(backend, "aisio-", 6) == 0 &&
+	    (!iter->opts->iosize || iter->opts->iosize % device->fs_blksize ||
+	     device->fs_blksize % FIL_PRP_PAGE_SIZE)) {
+		fprintf(stderr,
+			"iosize (%lu) must be a multiple of the file system block size (%u), "
+			"which must be a multiple of %lu\n",
+			iter->opts->iosize, device->fs_blksize, FIL_PRP_PAGE_SIZE);
+		return EINVAL;
+	}
+
 	xnvme_opts_set_defaults(&opts);
 	opts.homi_id = iter->opts->homi_id;
 	opts.nsid = iter->opts->nsid;
@@ -124,6 +135,13 @@ _xnvme_setup(struct fil_iter *iter, struct fil_dev *device, const char *uri)
 		xnvme_dev_close(dev);
 		fprintf(stderr, "xnvme_dev_derive_geo(): %d\n", err);
 		return err;
+	}
+	if (iter->opts->iosize > xnvme_dev_get_geo(dev)->mdts_nbytes) {
+		fprintf(stderr,
+			"iosize (%lu) exceeds the device's maximum data transfer size (%u)\n",
+			iter->opts->iosize, xnvme_dev_get_geo(dev)->mdts_nbytes);
+		xnvme_dev_close(dev);
+		return EINVAL;
 	}
 	device->nsid = xnvme_dev_get_nsid(dev);
 
@@ -830,9 +848,11 @@ _alloc(struct fil_iter *iter, uint32_t n_buffers)
 			}
 		} else if (iter->type == FIL_GPU) {
 #ifdef FIL_CUDA_ENABLED
+			// A command is at least a file system block
 			uint32_t n_cmds =
-				(iter->buffer_size / iter->opts->iosize) * device->n_buffers;
+				iter->buffer_size / device->fs_blksize * device->n_buffers;
 
+			device->gpu_io.n_cmds = n_cmds;
 			device->gpu_io.n_io = 0;
 
 			err = cudaMallocHost((void **)&device->gpu_io.cmds_host,
