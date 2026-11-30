@@ -82,25 +82,43 @@ fil_extent_slba(struct fil_dev *device, const struct xal_extent *extent, uint64_
 	return xal_fsbno_offset(device->xal, extent->start_block) / blocksize;
 }
 
-/// Issues a command reading 'nblocks' blocks from 'slba' into byte 'off' of the file
-typedef int (*fil_cmd_fn)(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off);
+/// A path's way of filling a buffer, called with the path's own argument
+struct fil_cmd_ops {
+	/// Issues a command reading 'nblocks' blocks from 'slba' into byte 'off' of the buffer
+	int (*read)(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off);
+	/// Zeroes 'nbytes' at byte 'off' of the buffer
+	int (*zero)(void *arg, uint64_t off, uint64_t nbytes);
+};
 
 /**
- * Split 'file' into commands of at most 'io_nblocks' blocks, merging extents
- * that are adjacent on the device, and lay it out contiguously
+ * Lay 'file' out in its buffer as the file system reads it: each extent at its
+ * offset in the file, read in commands of at most 'io_nblocks' blocks, with
+ * extents adjacent both in the file and on the device merged. Holes and
+ * unwritten extents read as zeros, and blocks past the one holding EOF are not
+ * read. Extents come sorted by offset and do not overlap.
  */
 static int
-_file_cmds(struct fil_dev *device, struct xal_inode *file, uint64_t blocksize, uint32_t io_nblocks,
-	   fil_cmd_fn fn, void *arg)
+_file_cmds(struct fil_iter *iter, struct fil_dev *device, struct xal_inode *file,
+	   uint64_t blocksize, uint32_t io_nblocks, const struct fil_cmd_ops *ops, void *arg)
 {
 	uint32_t xal_blksize = xal_get_sb_blocksize(device->xal);
 	uint32_t count = file->content.extents.count;
-	uint64_t slba = 0, run = 0, off = 0;
+	uint64_t end = (file->size + xal_blksize - 1) / xal_blksize * xal_blksize;
+	uint64_t slba = 0, run = 0, off = 0, pos = 0;
 	int err;
 
-	// The pass after the last extent issues the final run
+	if (end > iter->buffer_size) {
+		fprintf(stderr, "File %s does not fit its buffer of %lu bytes\n", file->name,
+			iter->buffer_size);
+		return EFBIG;
+	}
+
+	// The run of 'run' blocks from 'slba' lands at byte 'off', and the file is laid out
+	// up to byte 'pos'. The pass after the last extent issues the final run and zeroes
+	// any hole up to EOF.
 	for (uint32_t k = 0; k <= count; k++) {
-		uint64_t ext_slba = 0, ext_blocks = 0;
+		uint64_t ext_off = end, ext_nbytes = 0, ext_slba = 0;
+		bool unwritten = false;
 
 		if (k < count) {
 			const struct xal_extent *ext =
@@ -109,17 +127,31 @@ _file_cmds(struct fil_dev *device, struct xal_inode *file, uint64_t blocksize, u
 			if (!ext) {
 				return ESTALE;
 			}
+			ext_off = ext->start_offset * xal_blksize;
+			if (ext_off < pos) {
+				fprintf(stderr, "The extents of %s overlap or are out of order\n",
+					file->name);
+				return EINVAL;
+			}
+			if (ext_off >= end) {
+				continue;
+			}
+			ext_nbytes = ext->nblocks * xal_blksize;
+			if (ext_nbytes > end - ext_off) {
+				ext_nbytes = end - ext_off;
+			}
 			ext_slba = fil_extent_slba(device, ext, blocksize);
-			ext_blocks = (uint64_t)ext->nblocks * xal_blksize / blocksize;
-			if (run && ext_slba == slba + run) {
-				run += ext_blocks;
+			unwritten = ext->flag & XAL_EXTENT_UNWRITTEN;
+			if (!unwritten && run && ext_off == pos && ext_slba == slba + run) {
+				run += ext_nbytes / blocksize;
+				pos += ext_nbytes;
 				continue;
 			}
 		}
 		while (run) {
 			uint64_t n = run < io_nblocks ? run : io_nblocks;
 
-			err = fn(arg, slba, n, off);
+			err = ops->read(arg, slba, n, off);
 			if (err) {
 				return err;
 			}
@@ -127,8 +159,23 @@ _file_cmds(struct fil_dev *device, struct xal_inode *file, uint64_t blocksize, u
 			run -= n;
 			off += n * blocksize;
 		}
+		if (ext_off > pos) {
+			err = ops->zero(arg, pos, ext_off - pos);
+			if (err) {
+				return err;
+			}
+		}
+		pos = ext_off + ext_nbytes;
+		if (unwritten) {
+			err = ops->zero(arg, ext_off, ext_nbytes);
+			if (err) {
+				return err;
+			}
+			continue;
+		}
 		slba = ext_slba;
-		run = ext_blocks;
+		run = ext_nbytes / blocksize;
+		off = ext_off;
 	}
 	return 0;
 }
@@ -139,6 +186,8 @@ struct fil_cpu_cmd_arg {
 	uint8_t *buffer;
 	uint64_t blocksize;
 	uint32_t nsid;
+	bool on_device; ///< The buffers are in GPU memory, as for aisio-p2p
+	bool zeroed;    ///< A cudaMemset() has been issued that may not have finished
 };
 
 /// Submits a read; fil_io_cb reaps it, and a full queue is drained by poking it
@@ -173,6 +222,31 @@ _cpu_cmd(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off)
 	return 0;
 }
 
+static int
+_cpu_zero(void *arg, uint64_t off, uint64_t nbytes)
+{
+	struct fil_cpu_cmd_arg *a = arg;
+
+	if (a->on_device) {
+#ifdef FIL_CUDA_ENABLED
+		int err = cudaMemset(a->buffer + off, 0, nbytes);
+
+		if (err) {
+			fprintf(stderr, "cudaMemset(): %d\n", err);
+			return err;
+		}
+		a->zeroed = true;
+		return 0;
+#else
+		return ENOTSUP;
+#endif
+	}
+	memset(a->buffer + off, 0, nbytes);
+	return 0;
+}
+
+static const struct fil_cmd_ops cpu_ops = {.read = _cpu_cmd, .zero = _cpu_zero};
+
 /**
  * Submit all of a device's per-buffer reads. Always drains the queue before
  * returning -- including on the error path -- so no outstanding command is
@@ -187,6 +261,7 @@ _submit_device(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id)
 		.queue = device->queue,
 		.blocksize = blocksize,
 		.nsid = xnvme_dev_get_nsid(device->dev),
+		.on_device = iter->type == FIL_P2P,
 	};
 	uint32_t io_nblocks = iter->opts->iosize / blocksize;
 	int err = 0;
@@ -199,7 +274,7 @@ _submit_device(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id)
 			goto drain;
 		}
 		arg.buffer = device->buffers[j];
-		err = _file_cmds(device, file, blocksize, io_nblocks, _cpu_cmd, &arg);
+		err = _file_cmds(iter, device, file, blocksize, io_nblocks, &cpu_ops, &arg);
 		if (err) {
 			goto drain;
 		}
@@ -207,6 +282,17 @@ _submit_device(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id)
 
 drain:
 	xnvme_queue_drain(device->queue);
+#ifdef FIL_CUDA_ENABLED
+	// cudaMemset() on device memory returns before it is done
+	if (arg.zeroed) {
+		int sync_err = cudaDeviceSynchronize();
+
+		if (sync_err) {
+			fprintf(stderr, "cudaDeviceSynchronize(): %d\n", sync_err);
+			err = err ? err : sync_err;
+		}
+	}
+#endif
 	return err;
 }
 
@@ -264,9 +350,9 @@ fil_cpu_submit(struct fil_iter *iter)
 
 #ifdef FIL_CUDA_ENABLED
 struct fil_gpu_cmd_arg {
-	struct fil_iter *iter;
 	struct fil_gpu_io *gpu_io;
 	struct xal_inode *file;
+	uint8_t *buffer;
 	uint64_t blocksize;
 	uint32_t buf_id;
 };
@@ -284,9 +370,11 @@ _gpu_cmd(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off)
 	uint64_t entry = page + 1;
 	union xnvme_spec_sqe *cmd;
 
-	if (off + nbytes > a->iter->buffer_size || gpu_io->n_io == gpu_io->n_cmds) {
-		fprintf(stderr, "File %s does not fit its buffer of %lu bytes\n", a->file->name,
-			a->iter->buffer_size);
+	// _file_cmds() keeps a file in its buffer, and a command is at least a file system
+	// block, so this holds unless that sizing changes
+	if (gpu_io->n_io == gpu_io->n_cmds) {
+		fprintf(stderr, "File %s needs more than the %u commands of a batch\n",
+			a->file->name, gpu_io->n_cmds);
 		return EINVAL;
 	}
 
@@ -305,6 +393,22 @@ _gpu_cmd(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off)
 	}
 	return 0;
 }
+
+/// Ordered before the reads, as both go to the default stream
+static int
+_gpu_zero(void *arg, uint64_t off, uint64_t nbytes)
+{
+	struct fil_gpu_cmd_arg *a = arg;
+	int err;
+
+	err = cudaMemset(a->buffer + off, 0, nbytes);
+	if (err) {
+		fprintf(stderr, "cudaMemset(): %d\n", err);
+	}
+	return err;
+}
+
+static const struct fil_cmd_ops gpu_ops = {.read = _gpu_cmd, .zero = _gpu_zero};
 
 int
 fil_gpu_submit(struct fil_iter *iter)
@@ -331,11 +435,11 @@ fil_gpu_submit(struct fil_iter *iter)
 		dev_id = i % iter->n_devs;
 		device = iter->devs[dev_id];
 		arg = (struct fil_gpu_cmd_arg){
-			.iter = iter,
 			.gpu_io = &device->gpu_io,
 			.blocksize = blocksizes[dev_id],
 			.buf_id = device->buf++ % device->n_buffers,
 		};
+		arg.buffer = device->buffers[arg.buf_id];
 
 		err = fil_next_inode(iter, device, dev_id, arg.buf_id, &arg.file);
 		if (err) {
@@ -343,8 +447,8 @@ fil_gpu_submit(struct fil_iter *iter)
 		}
 		FIL_TIME_TICK(iter, prep_meta_time);
 
-		err = _file_cmds(device, arg.file, blocksizes[dev_id], io_nblocks[dev_id],
-				 _gpu_cmd, &arg);
+		err = _file_cmds(iter, device, arg.file, blocksizes[dev_id], io_nblocks[dev_id],
+				 &gpu_ops, &arg);
 		if (err) {
 			return err;
 		}
