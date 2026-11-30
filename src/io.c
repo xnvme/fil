@@ -41,51 +41,6 @@ fil_io_cb(struct xnvme_cmd_ctx *ctx, void *cb_arg)
 	xnvme_queue_put_cmd_ctx(ctx->async.queue, ctx);
 }
 
-/**
- * Read a physically-contiguous run of 'nblocks' device blocks starting at
- * 'slba' into '*dbuf', split into commands of at most 'io_nblocks' blocks (the
- * configured iosize). Advances '*dbuf' past the bytes read. Completions are
- * reaped asynchronously by fil_io_cb; when the queue is full 'poke' drains it.
- */
-static int
-_submit_run(struct xnvme_queue *queue, uint32_t nsid, uint64_t slba, uint64_t nblocks,
-	    uint32_t io_nblocks, uint64_t blocksize, void **dbuf)
-{
-	int err;
-
-	while (nblocks) {
-		struct xnvme_cmd_ctx *ctx;
-		uint64_t n = nblocks < io_nblocks ? nblocks : io_nblocks;
-		uint64_t nbytes = n * blocksize;
-
-		while ((ctx = xnvme_queue_get_cmd_ctx(queue)) == NULL) {
-			xnvme_queue_poke(queue, 0);
-		}
-
-		ctx->cmd.common.opcode = XNVME_SPEC_NVM_OPC_READ;
-		ctx->cmd.common.nsid = nsid;
-		ctx->cmd.nvm.slba = slba;
-		ctx->cmd.nvm.nlb = n - 1;
-
-		do {
-			err = xnvme_cmd_pass(ctx, *dbuf, nbytes, NULL, 0);
-			if (err == -EBUSY || err == -EAGAIN) {
-				xnvme_queue_poke(queue, 0);
-			}
-		} while (err == -EBUSY || err == -EAGAIN);
-		if (err) {
-			fprintf(stderr, "Failed to submit, err: %d\n", err);
-			xnvme_queue_put_cmd_ctx(queue, ctx);
-			return err;
-		}
-
-		slba += n;
-		*dbuf = (uint8_t *)*dbuf + nbytes;
-		nblocks -= n;
-	}
-	return 0;
-}
-
 static struct fil_file *
 fil_next_file(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id, uint32_t buf_id)
 {
@@ -127,39 +82,112 @@ fil_extent_slba(struct fil_dev *device, const struct xal_extent *extent, uint64_
 	return xal_fsbno_offset(device->xal, extent->start_block) / blocksize;
 }
 
+/// Issues a command reading 'nblocks' blocks from 'slba' into byte 'off' of the file
+typedef int (*fil_cmd_fn)(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off);
+
 /**
- * Read a coalesced run and tally the commands it takes into stats. A zero-length
- * run is a no-op, so the boundary and final flushes in _submit_device can call
- * this unconditionally.
+ * Split 'file' into commands of at most 'io_nblocks' blocks, merging extents
+ * that are adjacent on the device, and lay it out contiguously
  */
 static int
-_flush_run(struct fil_iter *iter, struct fil_dev *device, uint32_t nsid, uint64_t slba,
-	   uint64_t run, uint32_t io_nblocks, uint64_t blocksize, void **dbuf)
+_file_cmds(struct fil_dev *device, struct xal_inode *file, uint64_t blocksize, uint32_t io_nblocks,
+	   fil_cmd_fn fn, void *arg)
 {
+	uint32_t xal_blksize = xal_get_sb_blocksize(device->xal);
+	uint32_t count = file->content.extents.count;
+	uint64_t slba = 0, run = 0, off = 0;
 	int err;
 
-	if (!run) {
-		return 0;
+	// The pass after the last extent issues the final run
+	for (uint32_t k = 0; k <= count; k++) {
+		uint64_t ext_slba = 0, ext_blocks = 0;
+
+		if (k < count) {
+			const struct xal_extent *ext =
+				xal_extent_at(device->xal, file->content.extents.extent_idx + k);
+
+			if (!ext) {
+				return ESTALE;
+			}
+			ext_slba = fil_extent_slba(device, ext, blocksize);
+			ext_blocks = (uint64_t)ext->nblocks * xal_blksize / blocksize;
+			if (run && ext_slba == slba + run) {
+				run += ext_blocks;
+				continue;
+			}
+		}
+		while (run) {
+			uint64_t n = run < io_nblocks ? run : io_nblocks;
+
+			err = fn(arg, slba, n, off);
+			if (err) {
+				return err;
+			}
+			slba += n;
+			run -= n;
+			off += n * blocksize;
+		}
+		slba = ext_slba;
+		run = ext_blocks;
 	}
-	err = _submit_run(device->queue, nsid, slba, run, io_nblocks, blocksize, dbuf);
+	return 0;
+}
+
+struct fil_cpu_cmd_arg {
+	struct fil_iter *iter;
+	struct xnvme_queue *queue;
+	uint8_t *buffer;
+	uint64_t blocksize;
+	uint32_t nsid;
+};
+
+/// Submits a read; fil_io_cb reaps it, and a full queue is drained by poking it
+static int
+_cpu_cmd(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off)
+{
+	struct fil_cpu_cmd_arg *a = arg;
+	struct xnvme_cmd_ctx *ctx;
+	int err;
+
+	while ((ctx = xnvme_queue_get_cmd_ctx(a->queue)) == NULL) {
+		xnvme_queue_poke(a->queue, 0);
+	}
+
+	ctx->cmd.common.opcode = XNVME_SPEC_NVM_OPC_READ;
+	ctx->cmd.common.nsid = a->nsid;
+	ctx->cmd.nvm.slba = slba;
+	ctx->cmd.nvm.nlb = nblocks - 1;
+
+	do {
+		err = xnvme_cmd_pass(ctx, a->buffer + off, nblocks * a->blocksize, NULL, 0);
+		if (err == -EBUSY || err == -EAGAIN) {
+			xnvme_queue_poke(a->queue, 0);
+		}
+	} while (err == -EBUSY || err == -EAGAIN);
 	if (err) {
+		fprintf(stderr, "Failed to submit, err: %d\n", err);
+		xnvme_queue_put_cmd_ctx(a->queue, ctx);
 		return err;
 	}
-	iter->stats->io += (run + io_nblocks - 1) / io_nblocks;
+	a->iter->stats->io++;
 	return 0;
 }
 
 /**
- * Submit all of a device's per-buffer reads, coalescing physically-adjacent
- * extents into runs. Always drains the queue before returning -- including on
- * the error path -- so no outstanding command is left referencing a buffer.
+ * Submit all of a device's per-buffer reads. Always drains the queue before
+ * returning -- including on the error path -- so no outstanding command is
+ * left referencing a buffer.
  */
 static int
 _submit_device(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id)
 {
 	uint64_t blocksize = xnvme_dev_get_geo(device->dev)->lba_nbytes;
-	uint32_t xal_blksize = xal_get_sb_blocksize(device->xal);
-	uint32_t nsid = xnvme_dev_get_nsid(device->dev);
+	struct fil_cpu_cmd_arg arg = {
+		.iter = iter,
+		.queue = device->queue,
+		.blocksize = blocksize,
+		.nsid = xnvme_dev_get_nsid(device->dev),
+	};
 	uint32_t io_nblocks;
 	int err = 0;
 
@@ -171,43 +199,14 @@ _submit_device(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id)
 	io_nblocks = iter->opts->iosize / blocksize;
 
 	for (uint32_t j = 0; j < device->n_buffers; j++) {
-		void *dbuf = device->buffers[j];
-		uint64_t slba = 0, run = 0;
 		struct xal_inode *file;
 
 		err = fil_next_inode(iter, device, dev_id, j, &file);
 		if (err) {
 			goto drain;
 		}
-
-		/* Coalesce physically-adjacent extents into a single run and read
-		 * it back in iosize-sized commands; a run is flushed whenever the
-		 * next extent is not contiguous with it. */
-		for (uint32_t k = 0; k < file->content.extents.count; k++) {
-			const struct xal_extent *ext =
-				xal_extent_at(device->xal, file->content.extents.extent_idx + k);
-			uint64_t ext_slba, ext_blocks;
-
-			if (!ext) {
-				err = ESTALE;
-				goto drain;
-			}
-			ext_slba = fil_extent_slba(device, ext, blocksize);
-			ext_blocks = (uint64_t)ext->nblocks * xal_blksize / blocksize;
-
-			if (run && ext_slba == slba + run) {
-				run += ext_blocks;
-				continue;
-			}
-			err = _flush_run(iter, device, nsid, slba, run, io_nblocks, blocksize,
-					 &dbuf);
-			if (err) {
-				goto drain;
-			}
-			slba = ext_slba;
-			run = ext_blocks;
-		}
-		err = _flush_run(iter, device, nsid, slba, run, io_nblocks, blocksize, &dbuf);
+		arg.buffer = device->buffers[j];
+		err = _file_cmds(device, file, blocksize, io_nblocks, _cpu_cmd, &arg);
 		if (err) {
 			goto drain;
 		}
