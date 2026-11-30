@@ -105,7 +105,7 @@ filperf [<device-uri>] --data-dir <path> [options]
 | `--homi-id <n>` | _(none)_ | Id of the `homi` server holding the device; required for the `aisio` and `opends` backends |
 | `--batch-size <n>` | `1` | Number of files per batch |
 | `--batches <n>` | `1` | Number of batches to read |
-| `--iosize <n>` | `4096` | Number of bytes per I/O (`aisio` backends only) |
+| `--iosize <n>` | `4096` | Number of bytes per I/O, a multiple of the file system block size (`aisio` backends only) |
 | `--queue-depth <n>` | `128` | NVMe queue depth (`aisio` backends only) |
 | `--gpu-nqueues <n>` | `1` | Number of GPU queues (`aisio-gpu` only) |
 | `--warmup <n>` | `0` | Un-timed batches to run before starting the measurement window |

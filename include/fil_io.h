@@ -38,10 +38,14 @@ struct fil_cufile_io {
 };
 #endif
 
+/// The PRP page size; xNVMe does not expose CC.MPS, which uPCIe sets to 4 KiB
+#define FIL_PRP_PAGE_SIZE 4096UL
+
 struct fil_gpu_io {
 	union xnvme_spec_sqe *cmds_host;
 	union xnvme_spec_sqe *cmds_dev;
 	uint64_t *prp1_base;
+	uint32_t n_cmds; ///< Capacity of 'cmds_host' and 'cmds_dev'
 	uint32_t n_io;
 };
 

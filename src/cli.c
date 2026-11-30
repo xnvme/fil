@@ -31,8 +31,9 @@ print_help(const char *name)
 			"opends-stream, opends-async)\n");
 	fprintf(stderr, "\t --homi-id \t | \t The id of the homi server holding the device. "
 			"Required for the aisio and opends backends\n");
-	fprintf(stderr, "\t --iosize \t | \t The number of bytes per I/O (default = 4096). Only "
-			"relevant for backends: 'aisio-cpu', 'aisio-gpu' and 'aisio-p2p'\n");
+	fprintf(stderr, "\t --iosize \t | \t The number of bytes per I/O, a multiple of the file "
+			"system block size (default = 4096). Only relevant for backends: "
+			"'aisio-cpu', 'aisio-gpu' and 'aisio-p2p'\n");
 	fprintf(stderr, "\t --gpu-nqueues \t | \t The number of GPU queues to create (default = "
 			"1). Only relevant for backend: 'aisio-gpu'\n");
 	fprintf(stderr, "\t --queue-depth \t | \t The NVMe queue depth (default = 128). Only "
