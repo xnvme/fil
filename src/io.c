@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <libfil.h>
@@ -23,6 +24,9 @@
 #include <cuda_runtime.h>
 #include <cufile.h>
 #endif
+
+#define FIL_LEASE_WAIT_MS 5000
+#define FIL_LEASE_INTERVAL_MS 10
 
 /**
  * Queue completion callback: reap a finished read, tally any failure into the
@@ -59,20 +63,124 @@ fil_count_file(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id, u
 	iter->stats->bytes += nbytes;
 }
 
-static int
-fil_next_inode(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id, uint32_t buf_id,
-	       struct xal_inode **inode)
+static void
+_lease_backoff(uint32_t *waited)
 {
-	struct fil_file *file = fil_next_file(iter, device, dev_id, buf_id);
+	struct timespec interval = {.tv_nsec = FIL_LEASE_INTERVAL_MS * 1000000L};
+
+	nanosleep(&interval, NULL);
+	*waited += FIL_LEASE_INTERVAL_MS;
+}
+
+/// Writers of the file wait for _lease_drop(), which also cleans up on error
+static int
+_lease_take(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id, uint32_t buf_id,
+	    struct fil_lease **out)
+{
+	struct fil_lease *lease = &device->leases[buf_id];
+	struct xal_extents *extents;
+	struct xal_inode *inode;
+	char path[PATH_MAX];
+	uint32_t waited;
 	int err;
 
-	err = fil_file_inode(iter, device, file, inode);
+	lease->file = fil_next_file(iter, device, dev_id, buf_id);
+	err = fil_file_path(device, lease->file, path, sizeof(path));
 	if (err) {
 		return err;
 	}
-	fil_count_file(iter, device, dev_id, buf_id, (*inode)->size);
 
+	lease->fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (lease->fd == -1) {
+		err = errno;
+		fprintf(stderr, "Could not open %s: %d\n", path, err);
+		return err;
+	}
+
+	waited = 0;
+	while ((err = xal_extents_attach_fd(device->xal, NULL, lease->fd, &inode)) == -EAGAIN &&
+	       waited < FIL_LEASE_WAIT_MS) {
+		_lease_backoff(&waited);
+	}
+	if (err) {
+		fprintf(stderr, "xal_extents_attach_fd(%s): %d%s\n", path, err,
+			err == -EAGAIN ? ", the file stayed open for writing" : "");
+		return -err;
+	}
+	lease->inode = inode;
+
+	// -EAGAIN while xal recalls the map after a lease break
+	waited = 0;
+	while ((err = xal_extents_acquire(device->xal, lease->inode, &extents)) == -EAGAIN &&
+	       waited < FIL_LEASE_WAIT_MS) {
+		_lease_backoff(&waited);
+	}
+	if (err) {
+		fprintf(stderr, "xal_extents_acquire(%s): %d\n", path, err);
+		return -err;
+	}
+	lease->extents = extents;
+
+	fil_count_file(iter, device, dev_id, buf_id, lease->inode->size);
+
+	*out = lease;
 	return 0;
+}
+
+/// ESTALE when a writer got past the lease, so the data read may not be the file's
+static int
+_lease_drop(struct fil_dev *device, struct fil_lease *lease)
+{
+	uint32_t waited = 0;
+	int err = 0, rc;
+
+	if (lease->extents) {
+		rc = xal_extents_release(device->xal, lease->inode);
+		lease->extents = NULL;
+		if (rc) {
+			err = -rc;
+		}
+	}
+	if (lease->inode) {
+		// -EBUSY while xal revokes the lease after a break
+		while ((rc = xal_extents_detach_fd(device->xal, lease->inode)) == -EBUSY &&
+		       waited < FIL_LEASE_WAIT_MS) {
+			_lease_backoff(&waited);
+		}
+		if (rc) {
+			fprintf(stderr, "xal_extents_detach_fd(): %d\n", rc);
+			err = err && err != ESTALE ? err : -rc;
+		}
+		lease->inode = NULL;
+	}
+	if (lease->fd != -1) {
+		close(lease->fd);
+		lease->fd = -1;
+	}
+	return err;
+}
+
+static int
+_leases_drop(struct fil_iter *iter)
+{
+	int err = 0;
+
+	for (uint32_t i = 0; i < iter->n_devs; i++) {
+		struct fil_dev *device = iter->devs[i];
+
+		for (uint32_t j = 0; j < device->n_buffers; j++) {
+			int rc;
+
+			if (device->leases[j].fd == -1) {
+				continue;
+			}
+			rc = _lease_drop(device, &device->leases[j]);
+			if (rc && (!err || err == ESTALE)) {
+				err = rc;
+			}
+		}
+	}
+	return err;
 }
 
 /** Convert an extent's starting FS block to a device LBA. */
@@ -98,18 +206,19 @@ struct fil_cmd_ops {
  * read. Extents come sorted by offset and do not overlap.
  */
 static int
-_file_cmds(struct fil_iter *iter, struct fil_dev *device, struct xal_inode *file,
+_file_cmds(struct fil_iter *iter, struct fil_dev *device, const struct fil_lease *lease,
 	   uint64_t blocksize, uint32_t io_nblocks, const struct fil_cmd_ops *ops, void *arg)
 {
+	const char *name = device->paths + lease->file->path;
 	uint32_t xal_blksize = xal_get_sb_blocksize(device->xal);
-	uint32_t count = file->content.extents.count;
-	uint64_t end = (file->size + xal_blksize - 1) / xal_blksize * xal_blksize;
+	uint32_t count = lease->extents->count;
+	uint64_t end = (lease->inode->size + xal_blksize - 1) / xal_blksize * xal_blksize;
 	uint64_t slba = 0, run = 0, off = 0, pos = 0;
 	int err;
 
 	if (end > iter->buffer_size) {
-		fprintf(stderr, "File %s does not fit its buffer of %lu bytes\n", file->name,
-			iter->buffer_size);
+		fprintf(stderr, "File %s/%s does not fit its buffer of %lu bytes\n",
+			device->data_dir, name, iter->buffer_size);
 		return EFBIG;
 	}
 
@@ -122,19 +231,26 @@ _file_cmds(struct fil_iter *iter, struct fil_dev *device, struct xal_inode *file
 
 		if (k < count) {
 			const struct xal_extent *ext =
-				xal_extent_at(device->xal, file->content.extents.extent_idx + k);
+				xal_extent_at(device->xal, lease->extents->extent_idx + k);
 
 			if (!ext) {
-				return ESTALE;
+				return EINVAL;
 			}
 			ext_off = ext->start_offset * xal_blksize;
 			if (ext_off < pos) {
-				fprintf(stderr, "The extents of %s overlap or are out of order\n",
-					file->name);
+				fprintf(stderr,
+					"The extents of %s/%s overlap or are out of order\n",
+					device->data_dir, name);
 				return EINVAL;
 			}
 			if (ext_off >= end) {
 				continue;
+			}
+			if (ext->flag & XAL_EXTENT_NOADDR) {
+				fprintf(stderr,
+					"An extent of %s/%s has no address on the device\n",
+					device->data_dir, name);
+				return EIO;
 			}
 			ext_nbytes = ext->nblocks * xal_blksize;
 			if (ext_nbytes > end - ext_off) {
@@ -250,7 +366,7 @@ static const struct fil_cmd_ops cpu_ops = {.read = _cpu_cmd, .zero = _cpu_zero};
 /**
  * Submit all of a device's per-buffer reads. Always drains the queue before
  * returning -- including on the error path -- so no outstanding command is
- * left referencing a buffer.
+ * left referencing a buffer, and only then drops the leases.
  */
 static int
 _submit_device(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id)
@@ -264,17 +380,17 @@ _submit_device(struct fil_iter *iter, struct fil_dev *device, uint32_t dev_id)
 		.on_device = iter->type == FIL_P2P,
 	};
 	uint32_t io_nblocks = iter->opts->iosize / blocksize;
-	int err = 0;
+	int err = 0, drop_err;
 
 	for (uint32_t j = 0; j < device->n_buffers; j++) {
-		struct xal_inode *file;
+		struct fil_lease *lease;
 
-		err = fil_next_inode(iter, device, dev_id, j, &file);
+		err = _lease_take(iter, device, dev_id, j, &lease);
 		if (err) {
 			goto drain;
 		}
 		arg.buffer = device->buffers[j];
-		err = _file_cmds(iter, device, file, blocksize, io_nblocks, &cpu_ops, &arg);
+		err = _file_cmds(iter, device, lease, blocksize, io_nblocks, &cpu_ops, &arg);
 		if (err) {
 			goto drain;
 		}
@@ -293,7 +409,8 @@ drain:
 		}
 	}
 #endif
-	return err;
+	drop_err = _leases_drop(iter);
+	return err ? err : drop_err;
 }
 
 #ifdef FIL_CUDA_ENABLED
@@ -351,7 +468,7 @@ fil_cpu_submit(struct fil_iter *iter)
 #ifdef FIL_CUDA_ENABLED
 struct fil_gpu_cmd_arg {
 	struct fil_gpu_io *gpu_io;
-	struct xal_inode *file;
+	const char *name;
 	uint8_t *buffer;
 	uint64_t blocksize;
 	uint32_t buf_id;
@@ -373,8 +490,8 @@ _gpu_cmd(void *arg, uint64_t slba, uint64_t nblocks, uint64_t off)
 	// _file_cmds() keeps a file in its buffer, and a command is at least a file system
 	// block, so this holds unless that sizing changes
 	if (gpu_io->n_io == gpu_io->n_cmds) {
-		fprintf(stderr, "File %s needs more than the %u commands of a batch\n",
-			a->file->name, gpu_io->n_cmds);
+		fprintf(stderr, "File %s needs more than the %u commands of a batch\n", a->name,
+			gpu_io->n_cmds);
 		return EINVAL;
 	}
 
@@ -431,6 +548,7 @@ fil_gpu_submit(struct fil_iter *iter)
 	FIL_TIME_BEGIN(iter);
 	for (uint32_t i = 0; i < iter->opts->batch_size; i++) {
 		struct fil_gpu_cmd_arg arg;
+		struct fil_lease *lease;
 
 		dev_id = i % iter->n_devs;
 		device = iter->devs[dev_id];
@@ -441,16 +559,17 @@ fil_gpu_submit(struct fil_iter *iter)
 		};
 		arg.buffer = device->buffers[arg.buf_id];
 
-		err = fil_next_inode(iter, device, dev_id, arg.buf_id, &arg.file);
+		err = _lease_take(iter, device, dev_id, arg.buf_id, &lease);
 		if (err) {
-			return err;
+			goto fail;
 		}
+		arg.name = device->paths + lease->file->path;
 		FIL_TIME_TICK(iter, prep_meta_time);
 
-		err = _file_cmds(iter, device, arg.file, blocksizes[dev_id], io_nblocks[dev_id],
+		err = _file_cmds(iter, device, lease, blocksizes[dev_id], io_nblocks[dev_id],
 				 &gpu_ops, &arg);
 		if (err) {
-			return err;
+			goto fail;
 		}
 		FIL_TIME_TICK(iter, prep_cmds_time);
 	}
@@ -474,7 +593,7 @@ fil_gpu_submit(struct fil_iter *iter)
 				 cudaMemcpyHostToDevice);
 		if (err) {
 			fprintf(stderr, "cudaMemcpy failed: %d\n", err);
-			return err;
+			goto fail;
 		}
 	}
 	FIL_TIME_TICK(iter, io_memcpy_time);
@@ -493,13 +612,18 @@ fil_gpu_submit(struct fil_iter *iter)
 	err = cudaDeviceSynchronize();
 	if (err) {
 		fprintf(stderr, "cudaDeviceSynchronize failed: %d\n", err);
-		return err;
+		goto fail;
 	}
 	FIL_TIME_TICK(iter, io_sync_time);
 	FIL_TIME_KERNEL_ELAPSED(iter);
+	err = _leases_drop(iter);
 	clock_gettime(CLOCK_MONOTONIC_RAW, &end);
 	iter->stats->io_time += ELAPSED(start, end);
-	return 0;
+	return err;
+
+fail:
+	_leases_drop(iter);
+	return err;
 }
 #else
 int

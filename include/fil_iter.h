@@ -18,11 +18,12 @@ struct fil_dev {
 	struct xnvme_cuda_queue **cuda_queues;
 	struct xnvme_cuda_queue **cuda_queues_dev;
 	struct fil_gpu_io gpu_io;
-	struct xal *xal;
-	struct fil_file *files; ///< Sorted by class directory, then by name
+	struct xal *xal;          ///< aisio only
+	struct fil_lease *leases; ///< One per buffer; aisio only
+	struct fil_file *files;   ///< Sorted by class directory, then by name
 	struct fil_file_io *file_io;
-	int xal_seq; ///< Sequence lock of the batch in flight
 	char *data_dir;
+	char *mnt;   ///< Mount holding data_dir; aisio and opends only
 	char *paths; ///< Paths relative to data_dir
 	uint64_t n_files;
 	uint32_t fs_blksize;
@@ -53,13 +54,5 @@ struct fil_iter {
 /** Write the absolute path of 'file' to 'path' */
 int
 fil_file_path(struct fil_dev *device, struct fil_file *file, char *path, size_t len);
-
-/**
- * Where the index has 'file' now, looked up again by path after a re-index. Fails with
- * ESTALE, ENOENT if the file is gone, or EFBIG if it outgrew the buffers.
- */
-int
-fil_file_inode(struct fil_iter *iter, struct fil_dev *device, struct fil_file *file,
-	       struct xal_inode **inode);
 
 #endif

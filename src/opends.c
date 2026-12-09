@@ -32,14 +32,13 @@ struct fil_opends_io {
 
 /* OpenDS is configured through the environment, which it reads as the driver opens */
 int
-fil_opends_setup(const struct fil_opts *opts)
+fil_opends_setup(const struct fil_opts *opts, const char *mnt)
 {
 	opends_error_t derr;
 	char homi_id[16];
 
 	snprintf(homi_id, sizeof(homi_id), "%u", opts->homi_id);
-	if (setenv("OPENDS_AISIO_HOMI_ID", homi_id, 1) ||
-	    (opts->xal_shm[0] && setenv("OPENDS_XAL_SHM", opts->xal_shm, 1))) {
+	if (setenv("OPENDS_AISIO_HOMI_ID", homi_id, 1) || setenv("OPENDS_HOMI_MNT", mnt, 1)) {
 		return errno;
 	}
 
@@ -357,7 +356,7 @@ fil_opends_async_submit(struct fil_iter *iter)
 #else
 
 int
-fil_opends_setup(const struct fil_opts *FIL_UNUSED(opts))
+fil_opends_setup(const struct fil_opts *FIL_UNUSED(opts), const char *FIL_UNUSED(mnt))
 {
 	fprintf(stderr, "fil was built without the opends backend\n");
 	return ENOSYS;

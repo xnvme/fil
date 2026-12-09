@@ -9,12 +9,19 @@
 #include <stdint.h>
 
 struct xal_inode;
+struct xal_extents;
 
 struct fil_file {
-	struct xal_inode *inode; ///< Valid while 'seq' is current
-	size_t path;             ///< Offset into the device's paths
-	uint32_t label;          ///< Index of the class directory
-	int seq;                 ///< Sequence lock 'inode' was looked up under
+	size_t path;    ///< Offset into the device's paths
+	uint32_t label; ///< Index of the class directory
+};
+
+/// A file of the batch, held under a read lease until its reads are done
+struct fil_lease {
+	struct fil_file *file;
+	struct xal_inode *inode;
+	struct xal_extents *extents;
+	int fd;
 };
 
 struct fil_data {

@@ -28,15 +28,7 @@
 #include <libxal.h>
 #include <libxnvme.h>
 
-// Waiting for xal-server to publish its index
-#define XAL_ATTACH_TIMEOUT_MS 30000
-#define XAL_ATTACH_INTERVAL_MS 100
-
-// Waiting for a re-index, which walks the whole file system
-#define XAL_REINDEX_TIMEOUT_MS 300000
-#define XAL_REINDEX_NOTICE_MS 1000
-
-// Reads of the dataset or a batch before giving up on an index that keeps changing
+// Reads of a batch before giving up on files that keep changing
 #define FIL_READ_ATTEMPTS 3
 
 // Overhead for upcie heap beyond buffer data: covers NVMe queue allocations and internal metadata
@@ -251,102 +243,6 @@ gpu_err_close:
 #endif
 }
 
-// Waits while xal-server is still publishing the index
-static int
-_xal_attach(const char *shm_name, struct xal **xal)
-{
-	struct timespec interval = {.tv_nsec = XAL_ATTACH_INTERVAL_MS * 1000000L};
-	int err;
-
-	for (uint32_t waited = 0;; waited += XAL_ATTACH_INTERVAL_MS) {
-		err = xal_from_shm(shm_name, xal);
-		if ((err != -EAGAIN && err != -ESTALE) || waited >= XAL_ATTACH_TIMEOUT_MS) {
-			break;
-		}
-		nanosleep(&interval, NULL);
-	}
-
-	switch (err) {
-	case 0:
-		return 0;
-	case -ENOENT:
-		fprintf(stderr, "No xal index published under %s; is xal-server running?\n",
-			shm_name);
-		break;
-	case -EPROTO:
-		fprintf(stderr, "The xal index under %s was published by an incompatible xal\n",
-			shm_name);
-		break;
-	default:
-		fprintf(stderr, "xal_from_shm(%s): %d\n", shm_name, err);
-	}
-	return -err;
-}
-
-// xal_get_inode() cannot resolve the root of the index, so that is matched by path
-static int
-_find_data_dir(struct xal *xal, char *data_dir, struct xal_inode **out)
-{
-	char root_path[XAL_INODE_PATH_MAXLEN + 1];
-	struct xal_inode *root = xal_get_root(xal);
-	int err;
-
-	err = xal_inode_path(xal, root, root_path, sizeof(root_path));
-	if (err < 0) {
-		fprintf(stderr, "xal_inode_path(root): %d\n", err);
-		return -err;
-	}
-
-	if (strcmp(data_dir, root_path) == 0) {
-		*out = root;
-	} else {
-		err = xal_get_inode(xal, data_dir, out);
-		if (err) {
-			fprintf(stderr, "Couldn't find %s in the index of %s: %d\n", data_dir,
-				root_path, err);
-			return -err;
-		}
-	}
-
-	if (!xal_inode_is_dir(*out)) {
-		fprintf(stderr, "Not a directory: %s\n", data_dir);
-		return ENOTDIR;
-	}
-	return 0;
-}
-
-// Waits until the index is neither being rewritten nor waiting for a re-index
-static int
-_xal_settle(struct fil_dev *device)
-{
-	struct timespec interval = {.tv_nsec = XAL_ATTACH_INTERVAL_MS * 1000000L};
-
-	for (uint32_t waited = 0;; waited += XAL_ATTACH_INTERVAL_MS) {
-		int seq = xal_get_seq_lock(device->xal);
-
-		if (!(seq & 1) && !xal_is_dirty(device->xal)) {
-			device->xal_seq = seq;
-			return 0;
-		}
-		if (waited == XAL_REINDEX_NOTICE_MS) {
-			fprintf(stderr, "Waiting for xal-server to index %s\n", device->data_dir);
-		}
-		if (waited >= XAL_REINDEX_TIMEOUT_MS) {
-			fprintf(stderr,
-				"The index of %s stayed out of date; is xal-server running?\n",
-				device->data_dir);
-			return ESTALE;
-		}
-		nanosleep(&interval, NULL);
-	}
-}
-
-static bool
-_xal_current(struct fil_dev *device)
-{
-	return xal_get_seq_lock(device->xal) == device->xal_seq && !xal_is_dirty(device->xal);
-}
-
 static void
 _dataset_free(struct fil_dev *device)
 {
@@ -366,7 +262,7 @@ struct fil_listing {
 
 static int
 _add_file(struct fil_dev *device, struct fil_listing *l, const char *class_name,
-	  const char *file_name, uint32_t label, uint64_t size, struct xal_inode *inode)
+	  const char *file_name, uint32_t label, uint64_t size)
 {
 	size_t len = strlen(class_name) + 1 + strlen(file_name) + 1;
 
@@ -392,8 +288,8 @@ _add_file(struct fil_dev *device, struct fil_listing *l, const char *class_name,
 	}
 
 	snprintf(device->paths + l->paths_nbytes, len, "%s/%s", class_name, file_name);
-	device->files[device->n_files++] = (struct fil_file){
-		.inode = inode, .path = l->paths_nbytes, .label = label, .seq = device->xal_seq};
+	device->files[device->n_files++] =
+		(struct fil_file){.path = l->paths_nbytes, .label = label};
 	l->paths_nbytes += len;
 
 	l->stats->n_files++;
@@ -404,93 +300,13 @@ _add_file(struct fil_dev *device, struct fil_listing *l, const char *class_name,
 	return 0;
 }
 
-// The list refers to the index only by inode, so a re-index does not invalidate it
-static int
-_read_dataset(struct fil_dev *device, struct fil_stats *stats)
-{
-	struct fil_listing l = {.stats = stats};
-	struct xal_dentries classes;
-	struct xal_inode *root;
-	int err;
-
-	err = _xal_settle(device);
-	if (err) {
-		return err;
-	}
-
-	err = _find_data_dir(device->xal, device->data_dir, &root);
-	if (err) {
-		return err;
-	}
-	classes = root->content.dentries;
-
-	for (uint32_t i = 0; i < classes.count; i++) {
-		struct xal_inode *class_dir = xal_inode_at(device->xal, classes.inodes_idx + i);
-		struct xal_dentries dentries;
-
-		if (!class_dir) {
-			return ESTALE;
-		}
-		if (!xal_inode_is_dir(class_dir)) {
-			fprintf(stderr, "Not a class directory: %s/%s\n", device->data_dir,
-				class_dir->name);
-			return EINVAL;
-		}
-		dentries = class_dir->content.dentries;
-
-		for (uint32_t j = 0; j < dentries.count; j++) {
-			struct xal_inode *inode =
-				xal_inode_at(device->xal, dentries.inodes_idx + j);
-
-			if (!inode) {
-				return ESTALE;
-			}
-			if (!xal_inode_is_file(inode)) {
-				fprintf(stderr, "Not a regular file: %s/%s/%s\n", device->data_dir,
-					class_dir->name, inode->name);
-				return EINVAL;
-			}
-			err = _add_file(device, &l, class_dir->name, inode->name, i, inode->size,
-					inode);
-			if (err) {
-				return err;
-			}
-		}
-	}
-
-	return _xal_current(device) ? 0 : ESTALE;
-}
-
-static int
-_read_index(struct fil_iter *iter, struct fil_dev *device, struct fil_stats *stats)
-{
-	int err;
-
-	err = _xal_attach(iter->opts->xal_shm, &device->xal);
-	if (err) {
-		return err;
-	}
-	device->fs_blksize = xal_get_sb_blocksize(device->xal);
-
-	for (uint32_t attempt = 0; attempt < FIL_READ_ATTEMPTS; attempt++) {
-		memset(stats, 0, sizeof(*stats));
-		_dataset_free(device);
-
-		err = _read_dataset(device, stats);
-		if (err != ESTALE) {
-			break;
-		}
-	}
-	return err;
-}
-
 static int
 _skip_dots(const struct dirent *entry)
 {
 	return strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..");
 }
 
-// As the index sorts, so the labels match
+// Sorted, so labels do not depend on directory order
 static int
 _by_name(const struct dirent **a, const struct dirent **b)
 {
@@ -542,8 +358,8 @@ _list_class(struct fil_dev *device, struct fil_listing *l, int data_fd, const ch
 				class_name, files[j]->d_name);
 			err = EINVAL;
 		} else {
-			err = _add_file(device, l, class_name, files[j]->d_name, label, st.st_size,
-					NULL);
+			err = _add_file(device, l, class_name, files[j]->d_name, label,
+					st.st_size);
 		}
 	}
 
@@ -592,6 +408,88 @@ _list_dataset(struct fil_dev *device, struct fil_stats *stats)
 	return err;
 }
 
+static bool
+_takes_leases(const struct fil_opts *opts)
+{
+	return strcmp(opts->backend, "aisio-cpu") == 0 ||
+	       strcmp(opts->backend, "aisio-gpu") == 0 || strcmp(opts->backend, "aisio-p2p") == 0;
+}
+
+static bool
+_uses_homi(const struct fil_opts *opts)
+{
+	return strncmp(opts->backend, "aisio-", strlen("aisio-")) == 0 ||
+	       strncmp(opts->backend, "opends", strlen("opends")) == 0;
+}
+
+// The topmost ancestor of 'dir' on the same file system
+static int
+_find_mount(const char *dir, char **mnt)
+{
+	struct stat st, parent;
+	char *path, *slash;
+	int err;
+
+	path = realpath(dir, NULL);
+	if (!path) {
+		err = errno;
+		fprintf(stderr, "Could not resolve %s: %d\n", dir, err);
+		return err;
+	}
+	if (stat(path, &st) == -1) {
+		err = errno;
+		fprintf(stderr, "Could not stat %s: %d\n", path, err);
+		free(path);
+		return err;
+	}
+
+	while ((slash = strrchr(path, '/')) != path) {
+		*slash = '\0';
+		if (stat(path, &parent) == -1) {
+			err = errno;
+			fprintf(stderr, "Could not stat %s: %d\n", path, err);
+			free(path);
+			return err;
+		}
+		if (parent.st_dev != st.st_dev) {
+			*slash = '/';
+			break;
+		}
+	}
+	// The walk stops below /
+	if (slash == path && path[1] != '\0') {
+		if (stat("/", &parent) == -1) {
+			err = errno;
+			fprintf(stderr, "Could not stat /: %d\n", err);
+			free(path);
+			return err;
+		}
+		if (parent.st_dev == st.st_dev) {
+			path[1] = '\0';
+		}
+	}
+
+	*mnt = path;
+	return 0;
+}
+
+static int
+_xal_open(struct fil_dev *device)
+{
+	struct xal_opts opts = {
+		.watch_mode = XAL_WATCHMODE_READ_LEASE,
+		.mountpoint = device->mnt,
+	};
+	int err;
+
+	err = xal_open_from_uri(device->mnt, &device->xal, &opts);
+	if (err) {
+		fprintf(stderr, "xal_open_from_uri(%s): %d\n", device->mnt, err);
+		return -err;
+	}
+	return 0;
+}
+
 static int
 _dataset_setup(struct fil_iter *iter, struct fil_dev *device)
 {
@@ -604,14 +502,16 @@ _dataset_setup(struct fil_iter *iter, struct fil_dev *device)
 		return errno;
 	}
 
-	if (iter->opts->xal_shm[0] == '\0') {
-		err = _list_dataset(device, &stats);
-	} else {
-		err = _read_index(iter, device, &stats);
-	}
+	err = _list_dataset(device, &stats);
 	if (!err && !device->n_files) {
 		fprintf(stderr, "No files in %s\n", device->data_dir);
 		err = ENOENT;
+	}
+	if (!err && _uses_homi(iter->opts)) {
+		err = _find_mount(device->data_dir, &device->mnt);
+	}
+	if (!err && _takes_leases(iter->opts)) {
+		err = _xal_open(device);
 	}
 	if (err) {
 		fprintf(stderr, "Dataset in %s cannot be read: %d\n", device->data_dir, err);
@@ -622,6 +522,8 @@ _dataset_setup(struct fil_iter *iter, struct fil_dev *device)
 		}
 		free(device->data_dir);
 		device->data_dir = NULL;
+		free(device->mnt);
+		device->mnt = NULL;
 		return err;
 	}
 
@@ -646,48 +548,6 @@ fil_file_path(struct fil_dev *device, struct fil_file *file, char *path, size_t 
 	    (int)len) {
 		return ENAMETOOLONG;
 	}
-	return 0;
-}
-
-int
-fil_file_inode(struct fil_iter *iter, struct fil_dev *device, struct fil_file *file,
-	       struct xal_inode **inode)
-{
-	char path[PATH_MAX];
-	struct xal_inode *found;
-	int err;
-
-	if (file->seq == device->xal_seq) {
-		*inode = file->inode;
-		return 0;
-	}
-
-	err = fil_file_path(device, file, path, sizeof(path));
-	if (err) {
-		return err;
-	}
-
-	err = xal_get_inode(device->xal, path, &found);
-	if (!_xal_current(device)) {
-		return ESTALE;
-	}
-	if (err) {
-		fprintf(stderr, "%s is gone from the index: %d\n", path, err);
-		return -err;
-	}
-	if (!xal_inode_is_file(found)) {
-		fprintf(stderr, "Not a regular file: %s\n", path);
-		return EINVAL;
-	}
-	if (found->size > iter->buffer_size) {
-		fprintf(stderr, "%s grew to %lu bytes, past its buffer of %lu\n", path,
-			found->size, iter->buffer_size);
-		return EFBIG;
-	}
-
-	file->inode = found;
-	file->seq = device->xal_seq;
-	*inode = found;
 	return 0;
 }
 
@@ -851,6 +711,17 @@ _alloc(struct fil_iter *iter, uint32_t n_buffers)
 			err = errno;
 			fprintf(stderr, "Could not allocate array of buffers: %d\n", err);
 			return err;
+		}
+		if (device->xal) {
+			device->leases = malloc(sizeof(*device->leases) * device->n_buffers);
+			if (!device->leases) {
+				err = errno;
+				fprintf(stderr, "Could not allocate array of leases: %d\n", err);
+				return err;
+			}
+			for (uint32_t j = 0; j < device->n_buffers; j++) {
+				device->leases[j] = (struct fil_lease){.fd = -1};
+			}
 		}
 		if (iter->type == FIL_CPU && iter->opts->copy_to_gpu) {
 			device->gpu_buffers = malloc(sizeof(void *) * device->n_buffers);
@@ -1146,6 +1017,7 @@ fil_term(struct fil_iter *iter)
 			}
 			break;
 		}
+		free(device->leases);
 		if (device->xal) {
 			xal_close(device->xal);
 		}
@@ -1162,6 +1034,7 @@ fil_term(struct fil_iter *iter)
 		free(device->buffers);
 		_dataset_free(device);
 		free(device->data_dir);
+		free(device->mnt);
 		free(device);
 	}
 #ifdef FIL_CUDA_ENABLED
@@ -1209,20 +1082,6 @@ _init_stats(struct fil_stats **stats)
 	return 0;
 }
 
-static bool
-_xal_shm_required(const struct fil_opts *opts)
-{
-	return strcmp(opts->backend, "aisio-cpu") == 0 ||
-	       strcmp(opts->backend, "aisio-gpu") == 0 || strcmp(opts->backend, "aisio-p2p") == 0;
-}
-
-static bool
-_uses_homi(const struct fil_opts *opts)
-{
-	return strncmp(opts->backend, "aisio-", strlen("aisio-")) == 0 ||
-	       strncmp(opts->backend, "opends", strlen("opends")) == 0;
-}
-
 int
 fil_init(struct fil_iter **iter, char **dev_uris, uint32_t n_devs, struct fil_opts *opts)
 {
@@ -1242,11 +1101,6 @@ fil_init(struct fil_iter **iter, char **dev_uris, uint32_t n_devs, struct fil_op
 
 	if (!dev_uris[0] && strncmp(opts->backend, "aisio-", strlen("aisio-")) == 0) {
 		fprintf(stderr, "A device uri is required for the aisio backends\n");
-		return EINVAL;
-	}
-
-	if (opts->xal_shm[0] == '\0' && _xal_shm_required(opts)) {
-		fprintf(stderr, "xal_shm is required for the aisio backends\n");
 		return EINVAL;
 	}
 
@@ -1334,7 +1188,7 @@ fil_init(struct fil_iter **iter, char **dev_uris, uint32_t n_devs, struct fil_op
 
 		err = _dataset_setup(_iter, device);
 		if (err) {
-			fprintf(stderr, "XAL setup failed for %s: %d\n", dev_uris[i], err);
+			fprintf(stderr, "Dataset setup failed: %d\n", err);
 			free(device);
 			fil_term(_iter);
 			return err;
@@ -1343,6 +1197,14 @@ fil_init(struct fil_iter **iter, char **dev_uris, uint32_t n_devs, struct fil_op
 		_iter->n_devs++;
 	}
 	_iter->stats->avg_file_size /= _iter->stats->n_files;
+
+	// A file is attached once, so a batch cannot hold it twice
+	if (_takes_leases(opts) && opts->batch_size > _iter->stats->n_files) {
+		fprintf(stderr, "Batch size (%u) exceeds the %lu files of %s\n", opts->batch_size,
+			_iter->stats->n_files, opts->data_dir);
+		fil_term(_iter);
+		return EINVAL;
+	}
 
 	for (uint32_t i = 0; i < n_devs; i++) {
 		err = _xnvme_setup(_iter, _iter->devs[i], dev_uris[i]);
@@ -1354,7 +1216,7 @@ fil_init(struct fil_iter **iter, char **dev_uris, uint32_t n_devs, struct fil_op
 	}
 
 	if (_iter->type == FIL_OPENDS) {
-		err = fil_opends_setup(_iter->opts);
+		err = fil_opends_setup(_iter->opts, _iter->devs[0]->mnt);
 		if (err) {
 			fil_term(_iter);
 			return err;
@@ -1411,8 +1273,7 @@ fil_init(struct fil_iter **iter, char **dev_uris, uint32_t n_devs, struct fil_op
 	return 0;
 }
 
-// A re-index racing the reads can give their blocks to other files, so the batch is checked
-// once they completed, and read again
+// A writer let past a lease may have moved the blocks read, so the batch is read again
 static int
 _read_batch(struct fil_iter *iter)
 {
@@ -1425,25 +1286,9 @@ _read_batch(struct fil_iter *iter)
 	}
 
 	for (uint32_t attempt = 0; attempt < FIL_READ_ATTEMPTS; attempt++) {
-		bool current = true;
-
-		for (uint32_t i = 0; i < iter->n_devs; i++) {
-			err = _xal_settle(iter->devs[i]);
-			if (err) {
-				return err;
-			}
-		}
-
 		err = iter->io_fn(iter);
-		if (err && err != ESTALE) {
+		if (err != ESTALE) {
 			return err;
-		}
-
-		for (uint32_t i = 0; i < iter->n_devs; i++) {
-			current = current && _xal_current(iter->devs[i]);
-		}
-		if (!err && current) {
-			return 0;
 		}
 
 		iter->data->index = index;
@@ -1454,7 +1299,7 @@ _read_batch(struct fil_iter *iter)
 		}
 	}
 
-	fprintf(stderr, "The index changed during %u reads of the batch\n", FIL_READ_ATTEMPTS);
+	fprintf(stderr, "Files changed during %u reads of the batch\n", FIL_READ_ATTEMPTS);
 	return ESTALE;
 }
 
@@ -1483,7 +1328,6 @@ struct fil_opts
 fil_opts_default()
 {
 	struct fil_opts opts = {.data_dir = "",
-				.xal_shm = "",
 				.backend = "aisio-cpu",
 				.homi_id = 0,
 				.nsid = 1,
