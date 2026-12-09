@@ -22,9 +22,6 @@ print_help(const char *name)
 	fprintf(stderr, "Where <args> include \n");
 	fprintf(stderr, "\t --data-dir \t | \t Absolute path to a directory containing "
 			"subdirectories with files\n");
-	fprintf(stderr, "\t --xal-shm \t | \t The name of the xal-server index of the file "
-			"system holding data-dir. Required for the aisio backends. Optional "
-			"for the opends backends, which pass it to OpenDS as OPENDS_XAL_SHM\n");
 	fprintf(stderr, "\t --nsid \t | \t The namespace (default = 1)\n");
 	fprintf(stderr, "\t --backend \t | \t The backend to use for reading files (aisio-cpu "
 			"[default], aisio-gpu, aisio-p2p, posix, cufile, cufile-stream, opends, "
@@ -64,8 +61,6 @@ parse_args(int argc, char *argv[], struct fil_cli_args *args, struct fil_opts *o
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--data-dir") == 0) {
 			opts->data_dir = argv[++i];
-		} else if (strcmp(argv[i], "--xal-shm") == 0) {
-			opts->xal_shm = argv[++i];
 		} else if (strcmp(argv[i], "--nsid") == 0) {
 			opts->nsid = strtoul(argv[++i], (char **)NULL, 10);
 			if (opts->nsid == 0) {

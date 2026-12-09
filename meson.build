@@ -46,13 +46,13 @@ xnvme_dep = dependency(
 
 xal_dep = dependency(
   'xal',
-  version: '>=0.4.0',
+  version: '>=0.5.0',
   required: true
 )
 
 opends_dep = dependency(
   'opends_aisio',
-  version: '>=0.2.0',
+  version: '>=0.5.0',
   required: get_option('opends')
 )
 if get_option('opends').enabled() and not have_cuda

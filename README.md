@@ -11,12 +11,11 @@ Each version below is the oldest fil builds against.
 
 - [xNVMe](https://xnvme.io/) 0.8.0, with `homi` and `qublk` for the `aisio` and `opends`
   backends
-- [xal](https://github.com/xnvme/xal) 0.4.0, with `xal-server` for the `aisio` and
-  `opends` backends
+- [xal](https://github.com/xnvme/xal) 0.5.0, for the `aisio` backends
 - CUDA with cuFile, optional: without it the `aisio-gpu`, `cufile` and `opends` backends
   and `--copy-to-gpu` are not built, and the others are. The `cuda` build option
   (`auto`, `enabled`, `disabled`) chooses.
-- [OpenDS](https://github.com/xnvme/opends) 0.2.0 or later, optional and needing CUDA:
+- [OpenDS](https://github.com/xnvme/opends) 0.5.0 or later, optional and needing CUDA:
   without its `opends_aisio` library the `opends` backends are not built, and the others
   are. The `opends` build option (`auto`, `enabled`, `disabled`) chooses. OpenDS must be
   built against the same xNVMe as fil: one built against an older xNVMe does not link.
@@ -37,10 +36,9 @@ the NVMe device:
 
 1. `homi` holds the controller and shares it between processes.
 2. `qublk` serves the namespace through `homi` as `/dev/ublkb<N>`, which is mounted.
-3. `xal-server` publishes an index of the file system, with the extents of every file.
-4. The `aisio` backends look up the extents in the index and read them over queues of
-   their own from `homi`. The `opends` backends leave both to OpenDS, in the same
-   process, and FIL opens no device for them.
+3. The `aisio` backends map each file's extents with xal, under a read lease, and read
+   them over queues of their own from `homi`. The `opends` backends leave both to
+   OpenDS, in the same process, and FIL opens no device for them.
 
 The `posix` and `cufile` backends read through the file system and need none of this.
 
@@ -50,15 +48,6 @@ For example, with the controller at `0000:03:00.0`:
 homi serve 0000:03:00.0 --be upcie --homi-id 1
 qublk serve 0000:03:00.0 --be upcie --homi-id 1 --dev-id 1
 mount /dev/ublkb1 /mnt/datasets
-xal-server --config /usr/local/etc/xal/xal-server.conf
-```
-
-where `xal-server.conf` publishes the index as `/xal_dev0`:
-
-```toml
-devices = [
-  { uri = "/dev/ublkb1", shm_name = "/xal_dev0", mountpoint = "/mnt/datasets" },
-]
 ```
 
 The `homi` host heap (`--host-heap-size`) must hold the buffers of `aisio-cpu`:
@@ -70,11 +59,15 @@ and they take 1 / (514 - `--iosize` / 4096) of the buffers: under 1 % up to an `
 of 1.5 MiB, but half the buffers at 2 MiB and as much again as the buffers at 2052 KiB.
 An `--iosize` of 8 KiB or less needs no lists.
 
-When `xal-server` re-indexes (with a `watchmode`), the `aisio` backends wait and read
-any batch the re-index raced again, and OpenDS waits for a stale index on its own. A
-re-index walks the whole file system, so keep files that
-change often elsewhere. Without a `watchmode`, the index is valid only while the file
-system does not change. Sync the file system after writing the dataset.
+The `aisio` backends hold each file of a batch under a read lease until its reads are
+done, so writers wait for the batch. A file already open for writing fails the batch
+after five seconds. A writer the kernel lets through after
+`/proc/sys/fs/lease-break-time` has the batch read again. Leases need the files to be
+owned by the user running FIL, or `CAP_LEASE`. `--batch-size` must not exceed the number
+of files.
+
+A batch holds a descriptor per file. If opening one fails with error 24 (`EMFILE`), raise
+the open file limit, for example with `ulimit -n 65536`.
 
 ## Directory structure
 
@@ -105,7 +98,6 @@ filperf [<device-uri>] --data-dir <path> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--data-dir <path>` | _(required)_ | Absolute path to the directory containing class subdirectories |
-| `--xal-shm <name>` | _(none)_ | Name of the `xal-server` index. Required for the `aisio` backends. Optional for the `opends` backends, which pass it to OpenDS as `OPENDS_XAL_SHM` |
 | `--nsid <n>` | `1` | Namespace |
 | `--backend <name>` | `aisio-cpu` | I/O backend: `aisio-cpu`, `aisio-gpu`, `aisio-p2p`, `posix`, `cufile`, `cufile-stream`, `opends`, `opends-stream`, `opends-async` |
 | `--homi-id <n>` | _(none)_ | Id of the `homi` server holding the device; required for the `aisio` and `opends` backends |
@@ -123,14 +115,15 @@ filperf [<device-uri>] --data-dir <path> [options]
 `posix`, `cufile` and `opends` need no device uri: `opends` reads the device held by the
 `homi` server named by `--homi-id`. `--iosize` and `--queue-depth` do not apply to
 `opends`, which is tuned through its own `OPENDS_AISIO_*` environment variables, listed
-in the OpenDS README. FIL sets `OPENDS_AISIO_HOMI_ID` itself, and `OPENDS_XAL_SHM` when `--xal-shm` is given.
+in the OpenDS README. FIL sets `OPENDS_AISIO_HOMI_ID` itself, and `OPENDS_HOMI_MNT` to
+the mount holding `--data-dir`.
 
 ### Examples
 
 `aisio-cpu` reads directly from NVMe to CPU memory using xNVMe, through `homi`:
 
 ```
-filperf 0000:03:00.0 --homi-id 1 --xal-shm /xal_dev0 --data-dir /mnt/datasets/imagenetish \
+filperf 0000:03:00.0 --homi-id 1 --data-dir /mnt/datasets/imagenetish \
   --backend aisio-cpu --batches 10 --batch-size 1024 --summary
 ```
 
@@ -150,13 +143,12 @@ filperf --data-dir /mnt/datasets/imagenetish \
 `opends` reads into GPU memory through the OpenDS aisio file API, with DMA from NVMe to
 the GPU and no kernel in the read path, so `data-dir` must be on the device `homi` holds.
 FIL opens each file through the mounted file system to hand OpenDS a handle, and OpenDS
-looks up its extents in the same index as the `aisio` backends. `opends-stream` is the
-same backend with every read ordered on a CUDA stream, and `opends-async` submits the
-whole batch through the OpenDS async API and awaits the reads in submission order. As
-with `cufile`, IOPS equals File/s.
+maps its extents under a lease. `opends-stream` is the same backend with every read
+ordered on a CUDA stream, and `opends-async` submits the whole batch through the OpenDS
+async API and awaits the reads in submission order. As with `cufile`, IOPS equals File/s.
 
 ```
-filperf --homi-id 1 --xal-shm /xal_dev0 --data-dir /mnt/datasets/imagenetish \
+filperf --homi-id 1 --data-dir /mnt/datasets/imagenetish \
   --backend opends-async --batches 10 --batch-size 1024 --summary
 ```
 

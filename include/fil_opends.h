@@ -8,7 +8,7 @@ struct fil_opts;
 struct fil_opends_io;
 
 int
-fil_opends_setup(const struct fil_opts *opts);
+fil_opends_setup(const struct fil_opts *opts, const char *mnt);
 
 int
 fil_opends_buf_alloc(struct fil_iter *iter, void **buf);

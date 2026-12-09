@@ -1,7 +1,7 @@
 /**
  * Public API for FIL: File Iterator Library
  * This library allows you to iterate batch-wise over files on a mounted
- * file system, using the index of the file system that xal-server publishes.
+ * file system, reading each file's extents under a lease through xal.
  *
  * The library works with the following directory structure:
  * <data_dir>/a/file0
@@ -29,7 +29,6 @@ struct fil_iter;
  */
 struct fil_opts {
 	char *data_dir;   ///< Absolute path to a directory containing subdirectories with files
-	char *xal_shm;    ///< Name of the xal-server index; aisio and opends backends only
 	char *backend;    ///< The backend to use
 	uint32_t homi_id; ///< The homi server the aisio and opends backends attach to
 	uint32_t nsid;    ///< The namespace
@@ -74,7 +73,6 @@ struct fil_output {
  * Get default options
  *
  * data_dir = ""
- * xal_shm = ""
  * backend = "aisio-cpu"
  * homi_id = 0
  * nsid = 1
